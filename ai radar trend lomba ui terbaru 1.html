@@ -1,0 +1,279 @@
+# sentravisi_app.py
+# ---------------------------------
+# A lightweight Streamlit web app prototype for "Tech-Driven Market Visibility"
+# Idea: AI-Powered Market Sentiment Radar for SMEs/UMKM
+# ---------------------------------
+# How it works (summary):
+# - User enters a keyword (e.g., "kopi susu").
+# - App simulates data collection (or loads a CSV of posts) and performs basic
+#   sentiment + trend analysis with a tiny rule-based lexicon (no heavy deps).
+# - App shows: trend line, sentiment pie, top keywords, auto-generated insights.
+# - App can export a mini report (Markdown) and CSV.
+# ---------------------------------
+
+import io
+import re
+import time
+from datetime import datetime, timedelta
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.express as px
+
+# -----------------------
+# Minimal sentiment lexicon
+# -----------------------
+POS_WORDS = {
+    "bagus","enak","murah","recommend","recomended","rekomendasi","mantap","top","favorit","nyaman","cepat","puas","keren","worth","worthit","ramah","bersih","segar","premium","lucu","kekinian","booming","viral","naik","suka","love","good","great","best","wow","mantul","juara"
+}
+NEG_WORDS = {
+    "mahal","buruk","jelek","lambat","lama","telat","kecewa","mengecewakan","parah","bingung","susah","ribet","ancur","palsu","tipu","bohong","busuk","basi","hancur","pecah","macet","turun","drop","bad","worst","gagal","jelek","gaenak","tidakenak","overprice"
+}
+STOPWORDS = set("""
+    a ada adalah aja atau and adalah di ke dari yang dan the ini itu untuk dengan pada sangat lebih by of to in on at ya si nih deh kok kan pun tidak bukan belum sudah jadi karena agar jika bila ketika maka serta lalu namun tapi sehingga yaitu yakni dll dll.
+""".split())
+
+URL_RE = re.compile(r"https?://\S+|www\.\S+")
+MENTION_RE = re.compile(r"[@#]\w+")
+NONALNUM_RE = re.compile(r"[^a-z0-9\s]")
+
+# -----------------------
+# Helper functions
+# -----------------------
+
+def clean_text(text: str) -> str:
+    text = text.lower()
+    text = URL_RE.sub(" ", text)
+    text = MENTION_RE.sub(" ", text)
+    text = NONALNUM_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def simple_sentiment(text: str) -> float:
+    """Return sentiment score in [-1, 1] using a super-simple lexicon.
+    Positive word +1, negative word -1, normalized by length.
+    """
+    t = clean_text(text)
+    tokens = [w for w in t.split() if w not in STOPWORDS]
+    if not tokens:
+        return 0.0
+    pos = sum(1 for w in tokens if w in POS_WORDS)
+    neg = sum(1 for w in tokens if w in NEG_WORDS)
+    score = pos - neg
+    # Normalize with sqrt for smoother scaling
+    return max(-1.0, min(1.0, score / max(1.0, np.sqrt(len(tokens)))))
+
+
+def extract_keywords(texts, top_k=10):
+    all_tokens = []
+    for t in texts:
+        ct = clean_text(str(t))
+        toks = [w for w in ct.split() if w not in STOPWORDS and len(w) > 2]
+        all_tokens.extend(toks)
+    counter = Counter(all_tokens)
+    return [w for w, _ in counter.most_common(top_k)]
+
+
+def simulate_posts(keyword: str, days: int = 14, n_per_day=(15, 40)) -> pd.DataFrame:
+    """Generate a fake dataset of social posts for demo purposes.
+    Columns: timestamp, text, source
+    """
+    rng = np.random.default_rng(abs(hash(keyword)) % (2**32))
+    now = datetime.now()
+    rows = []
+    for i in range(days, 0, -1):
+        day = now - timedelta(days=i)
+        n = rng.integers(n_per_day[0], n_per_day[1])
+        for _ in range(int(n)):
+            sentiment_seed = rng.uniform(-1, 1)
+            if sentiment_seed > 0.3:
+                phrase = f"{keyword} enak banget! worth it, rekomendasi."
+            elif sentiment_seed < -0.3:
+                phrase = f"{keyword} mahal dan mengecewakan, ga rekomen."
+            else:
+                phrase = f"lagi cari info {keyword} kekinian."
+            ts = day + timedelta(minutes=int(rng.integers(0, 24*60)))
+            source = rng.choice(["Twitter/X", "Instagram", "TikTok", "Forum", "Berita"])
+            rows.append({"timestamp": ts, "text": phrase, "source": source})
+    df = pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)
+    return df
+
+
+def aggregate_daily_sentiment(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return pd.DataFrame({"date": [], "volume": [], "avg_sentiment": []})
+    tmp = df.copy()
+    tmp["date"] = pd.to_datetime(tmp["timestamp"]).dt.date
+    tmp["sentiment"] = tmp["text"].astype(str).apply(simple_sentiment)
+    daily = tmp.groupby("date").agg(volume=("text","count"), avg_sentiment=("sentiment","mean")).reset_index()
+    return daily
+
+
+def auto_insights(keyword: str, daily_df: pd.DataFrame, posts_df: pd.DataFrame) -> list:
+    insights = []
+    if daily_df.empty:
+        return ["Belum ada data untuk dianalisis."]
+
+    # Trend insight
+    if len(daily_df) >= 7:
+        last7 = daily_df.tail(7)
+        first = max(1, int(round(last7["volume"].iloc[0], 2)))
+        last = max(1, int(round(last7["volume"].iloc[-1], 2)))
+        change = (last - first) / max(1, first)
+        if change > 0.2:
+            insights.append(f"Volume percakapan tentang '{keyword}' naik {(change*100):.0f}% dalam 7 hari terakhir.")
+        elif change < -0.2:
+            insights.append(f"Volume percakapan tentang '{keyword}' turun {abs(change*100):.0f}% dalam 7 hari terakhir.")
+        else:
+            insights.append(f"Volume percakapan '{keyword}' relatif stabil dalam 7 hari terakhir.")
+
+    # Sentiment insight
+    avg_sent = daily_df["avg_sentiment"].mean()
+    if avg_sent > 0.15:
+        insights.append("Sentimen publik cenderung positif — momentum promosi disarankan.")
+    elif avg_sent < -0.15:
+        insights.append("Sentimen publik cenderung negatif — evaluasi pricing/quality & komunikasikan perbaikan.")
+    else:
+        insights.append("Sentimen publik netral — peluang eksperimen konten untuk tingkatkan engagement.")
+
+    # Keyword suggestions
+    top_kw = extract_keywords(posts_df["text"].tolist(), top_k=6)
+    if top_kw:
+        examples = ", ".join(top_kw[:4])
+        insights.append(f"Kata kunci terkait yang sering muncul: {examples}.")
+
+    return insights
+
+
+def build_markdown_report(keyword: str, daily_df: pd.DataFrame, posts_df: pd.DataFrame, insights: list) -> str:
+    total_posts = len(posts_df)
+    avg_sent = daily_df["avg_sentiment"].mean() if not daily_df.empty else 0
+    pos_rate = (posts_df["text"].apply(simple_sentiment) > 0.1).mean() if total_posts else 0
+    neg_rate = (posts_df["text"].apply(simple_sentiment) < -0.1).mean() if total_posts else 0
+
+    md = [
+        f"# SentraVisi — Laporan Analisis \n",
+        f"**Kata kunci:** {keyword}\n",
+        f"**Periode:** {posts_df['timestamp'].min().date() if total_posts else '-'} — {posts_df['timestamp'].max().date() if total_posts else '-'}\n",
+        f"**Total percakapan:** {total_posts}\n",
+        f"**Rata-rata sentimen:** {avg_sent:.2f}\n",
+        "\n## Insight Utama\n",
+    ]
+    for i, ins in enumerate(insights, 1):
+        md.append(f"{i}. {ins}\n")
+
+    md.append("\n## Rekomendasi Tindakan\n")
+    md.append("- Naikkan konten/iklan pada jam/kanal dengan volume tertinggi.\n")
+    md.append("- Uji varian produk yang terkait dengan kata kunci trending.\n")
+    md.append("- Tanggapi keluhan umum untuk menurunkan sentimen negatif.\n")
+
+    md.append("\n## Ringkasan Sentimen\n")
+    md.append(f"- Positif: {pos_rate*100:.0f}% | Negatif: {neg_rate*100:.0f}% | Lainnya: {(100 - pos_rate*100 - neg_rate*100):.0f}%\n")
+
+    md.append("\n_Dibuat otomatis oleh SentraVisi._\n")
+    return "".join(md)
+
+# -----------------------
+# Streamlit UI
+# -----------------------
+
+st.set_page_config(page_title="SentraVisi — Market Visibility Radar", page_icon="📈", layout="wide")
+
+st.title("📈 SentraVisi — Market Visibility Radar")
+st.caption("Demo ringan untuk lomba: analisis tren & sentimen publik berbasis keyword.")
+
+with st.sidebar:
+    st.header("⚙️ Pengaturan")
+    keyword = st.text_input("Kata kunci", value="kopi susu")
+    days = st.slider("Rentang hari", min_value=7, max_value=60, value=14)
+    st.markdown("---")
+    st.write("**Input Data Kustom (opsional)**")
+    st.caption("Upload CSV kolom: timestamp(text tanggal/waktu), text, source")
+    uploaded = st.file_uploader("Upload CSV", type=["csv"])    
+    st.markdown("---")
+    st.write("**Ekspor**")
+    want_report = st.checkbox("Siapkan laporan (Markdown)", value=True)
+
+# Load or simulate data
+if uploaded is not None:
+    df = pd.read_csv(uploaded)
+    # Try to coerce timestamp
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    else:
+        st.error("CSV harus memiliki kolom 'timestamp'.")
+        st.stop()
+    if "text" not in df.columns:
+        st.error("CSV harus memiliki kolom 'text'.")
+        st.stop()
+    if "source" not in df.columns:
+        df["source"] = "unknown"
+    df = df.dropna(subset=["timestamp","text"]).sort_values("timestamp").reset_index(drop=True)
+else:
+    df = simulate_posts(keyword, days=days)
+
+# Compute sentiment & aggregates
+if df.empty:
+    st.warning("Tidak ada data untuk ditampilkan.")
+    st.stop()
+
+work = df.copy()
+work["sentiment"] = work["text"].astype(str).apply(simple_sentiment)
+
+col1, col2, col3 = st.columns(3)
+with col1:
+    st.metric("Total Percakapan", f"{len(work):,}")
+with col2:
+    st.metric("Sentimen Rata-rata", f"{work['sentiment'].mean():.2f}")
+with col3:
+    st.metric("Periode", f"{work['timestamp'].min().date()} → {work['timestamp'].max().date()}")
+
+# Trend chart
+daily = aggregate_daily_sentiment(work)
+fig_trend = px.line(daily, x="date", y="volume", markers=True, title="Perkembangan Volume Percakapan Harian")
+st.plotly_chart(fig_trend, use_container_width=True)
+
+# Sentiment distribution
+bins = pd.cut(work["sentiment"], bins=[-1.01, -0.1, 0.1, 1.01], labels=["Negatif","Netral","Positif"]) 
+sent_dist = bins.value_counts().reset_index()
+sent_dist.columns = ["label","count"]
+fig_pie = px.pie(sent_dist, names="label", values="count", title="Distribusi Sentimen")
+st.plotly_chart(fig_pie, use_container_width=True)
+
+# Top sources
+src_counts = work["source"].value_counts().reset_index()
+src_counts.columns = ["source","count"]
+fig_bar = px.bar(src_counts, x="source", y="count", title="Sumber Percakapan")
+st.plotly_chart(fig_bar, use_container_width=True)
+
+# Top keywords
+top_kw = extract_keywords(work["text"].tolist(), top_k=10)
+st.subheader("🔥 Top Keywords Terkait")
+st.write(", ".join(top_kw) if top_kw else "-")
+
+# Insights
+insights = auto_insights(keyword, daily, work)
+st.subheader("💡 Insight Otomatis")
+for ins in insights:
+    st.write(f"- {ins}")
+
+# Data preview
+with st.expander("🔍 Lihat sampel data mentah"):
+    st.dataframe(work.head(50))
+
+# Exports
+colA, colB = st.columns(2)
+with colA:
+    csv_bytes = work.to_csv(index=False).encode("utf-8")
+    st.download_button("⬇️ Unduh Data CSV", data=csv_bytes, file_name=f"sentravisi_{keyword.replace(' ','_')}.csv", mime="text/csv")
+
+with colB:
+    if want_report:
+        md_report = build_markdown_report(keyword, daily, work, insights)
+        st.download_button("📝 Unduh Laporan (Markdown)", data=md_report.encode("utf-8"), file_name=f"sentravisi_report_{keyword.replace(' ','_')}.md", mime="text/markdown")
+
+# Footer note
+st.caption("Prototype edukasi — analisis sentimen sederhana berbasis leksikon. Di produksi, ganti dengan data nyata (API) & model NLP yang lebih kuat.")
